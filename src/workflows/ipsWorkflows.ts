@@ -419,8 +419,16 @@ function mergeDemographics(golden: R4.IPatient, sources: R4.IPatient[]): R4.IPat
 
   const seen = new Set<string>()
   const identifier: R4.IIdentifier[] = []
+  let sourceKeyAdded = false
   for (const p of [golden, ...sources]) {
     for (const id of p.identifier || []) {
+      // The SEDISH source key (mspp_code-patient_id) is a per-facility internal idempotency key;
+      // a cross-facility patient carries several. Keep only one so the summary shows a single
+      // "SEDISH Source Key" instead of one per site.
+      if (id.system === SOURCE_KEY_SYSTEM) {
+        if (sourceKeyAdded) continue
+        sourceKeyAdded = true
+      }
       const key = `${id.system || ''}|${id.value || ''}`
       if (!seen.has(key)) {
         seen.add(key)
@@ -470,6 +478,42 @@ function rewriteSubjectToGolden(resource: any, sourceIdSet: Set<string>, goldenI
  * to the golden id so the document is single-subject. The golden record (with demographics from
  * the MPI) is the Composition subject and is included as the Patient entry.
  */
+// SEDISH internal source-key identifier system (mspp_code-patient_id). Per-facility; collapsed to a
+// single entry on the IPS subject.
+const SOURCE_KEY_SYSTEM = 'http://sedish-haiti.org/fhir/source-key'
+
+// FHIR observation-category codes that are NOT clinical results and must be kept out of the IPS
+// "Results & Observations" section (social/family history, questionnaire/survey answers).
+const NON_RESULT_OBS_CATEGORIES = new Set(['survey', 'social-history', 'exam-questionnaire'])
+
+// An IPS "Results" observation must carry an actual result value (or components). Grouping/construct
+// obs (obs-group headers, immunization sequence/history placeholders) carry no value and render as
+// "--"; social/survey answers are excluded by category. Everything else (labs, vitals) is reportable.
+function isReportableObservation(o: any): boolean {
+  const hasValue = !!(
+    o &&
+    (o.valueQuantity ||
+      o.valueCodeableConcept ||
+      o.valueString !== undefined ||
+      o.valueBoolean !== undefined ||
+      o.valueInteger !== undefined ||
+      o.valueDateTime ||
+      o.valuePeriod ||
+      o.valueRange ||
+      o.valueRatio ||
+      o.valueSampledData ||
+      o.valueTime ||
+      (o.component && o.component.length))
+  )
+  if (!hasValue) return false
+  for (const c of (o.category || []) as any[]) {
+    for (const coding of c.coding || []) {
+      if (coding.code && NON_RESULT_OBS_CATEGORIES.has(String(coding.code))) return false
+    }
+  }
+  return true
+}
+
 export async function generateConsolidatedIpsBundle(
   mpiPatients: R4.IPatient[],
 ): Promise<R4.IBundle> {
@@ -553,6 +597,13 @@ export async function generateConsolidatedIpsBundle(
   const sourceIdSet = new Set(gatherIds)
   for (const rt of Object.keys(collected)) {
     for (const r of collected[rt]) rewriteSubjectToGolden(r, sourceIdSet, base.id)
+  }
+
+  // Curate the IPS "Results & Observations": keep only clinical results (labs, vitals), dropping
+  // valueless grouping/construct obs and social/survey answers. Filtering collected['Observation']
+  // here fixes both the section references and the bundle entries (both read from it).
+  if (collected['Observation']) {
+    collected['Observation'] = collected['Observation'].filter(isReportableObservation)
   }
 
   const refs = (rt: string): R4.IReference[] =>
